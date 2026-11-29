@@ -16,6 +16,7 @@ On Activating the effect:
 *   It this effect is negated, it remains in the hand, and the Battle Phase doesn't end.
 *   This effect can be negated by "Royal Oppression", in which case it will be destroyed.
 *   You can only activate 1 trigger effect in your hand per chain, so you can only activate 1 "Battle Fader" per chain.
+*   When this effect resolves, you move to the end of the Battle Phase.
 
 On Banishing this card:
 *   Once Summoned, it can't be sent to the GY as a cost (but it can be tributed, used as material, etc)
