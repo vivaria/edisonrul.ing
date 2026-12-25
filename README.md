@@ -20,8 +20,10 @@ The goals of **Edisonrul.ing** are as follows:
 
 ## Refreshing rulings
 
-The [refresh workflow](.github/workflows/refresh-rulings.yml) runs daily at 06:17 UTC. It fetches rulings from [mikaRulings](https://github.com/MikaMikaDE/mikaRulings) and edisonformat.com, validates and builds the docs, and commits changes to `main` when needed.
+The [refresh workflow](.github/workflows/refresh-rulings.yml) runs daily at 06:17 UTC. It fetches rulings from [mikaRulings](https://github.com/MikaMikaDE/mikaRulings), validates and builds the docs, and commits changes to `main` when needed.
+
+Edisonformat.com rarely changes, so it is only fetched on the 1st of each month. Other runs keep the historical sections already in `docs/source/cards`. If the site is rate limiting or down, the monthly run does the same and shows a warning. To fetch it sooner, such as after changing how it is parsed or adding cards to the CSV, run the workflow manually with `fetch_efcom` ticked.
 
 Pull requests run a dry run and upload a `rulings-patch` artifact if changes are found. Manual runs default to dry run; disabling it permits a push only from `main`. Actions needs write permission and branch rules must allow the push. Read the Docs must be configured to rebuild on pushes.
 
-For local runs, install `requirements-fetch.txt` with Python 3.12 and run `python fetch.py --json-dir PATH_TO_MIKARULINGS_CARDS`. Run tests with `python -m pytest tests`. The `--skip-efcom` option writes empty historical sections.
+For local runs, install `requirements-fetch.txt` with Python 3.12 and run `python fetch.py --json-dir PATH_TO_MIKARULINGS_CARDS`. Run tests with `python -m pytest tests`. The `--skip-efcom` option keeps the existing historical sections instead of fetching edisonformat.com.

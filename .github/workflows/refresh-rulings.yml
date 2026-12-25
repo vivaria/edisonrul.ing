@@ -4,13 +4,20 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    - cron: '17 6 * * *'
+    # edisonformat.com rarely changes, so it is only fetched on the 1st.
+    # The "Refresh card pages" step checks for that exact cron string.
+    - cron: '17 6 2-31 * *'
+    - cron: '17 6 1 * *'
   workflow_dispatch:
     inputs:
       dry_run:
         description: Generate and validate a patch without pushing
         type: boolean
         default: true
+      fetch_efcom:
+        description: Also fetch edisonformat.com (otherwise monthly)
+        type: boolean
+        default: false
 
 concurrency:
   group: refresh-rulings-${{ github.ref }}
@@ -48,9 +55,15 @@ jobs:
       - name: Run generator tests
         run: python -m pytest tests
       - name: Refresh card pages
+        env:
+          FETCH_EFCOM: ${{ github.event.schedule == '17 6 1 * *' || inputs.fetch_efcom == true }}
         run: |
+          args=(--json-dir upstream-rulings/cards)
+          if [ "$FETCH_EFCOM" != "true" ]; then
+            args+=(--skip-efcom)
+          fi
           echo "Upstream rulings revision: $(git -C upstream-rulings rev-parse HEAD)"
-          python fetch.py --json-dir upstream-rulings/cards
+          python fetch.py "${args[@]}"
       - name: Build documentation
         run: sphinx-build -W -j 4 -b html docs/source "$RUNNER_TEMP/rulings-html"
       - name: Prepare patch

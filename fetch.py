@@ -12,6 +12,10 @@ the CSV are logged but not written.
 The efnet phase reads from a local clone of the edisonformat.net card-data
 repository (one JSON file per card, named by numeric ID).  No network requests
 are made for that phase.
+
+edisonformat.com rarely changes, so --skip-efcom keeps the historical sections
+already in the generated pages instead of fetching them again.  The same thing
+happens if the site is rate limiting us or down.
 """
 
 from __future__ import annotations
@@ -49,7 +53,12 @@ EFCOM_URLS = [
 OUTPUT_ROOT          = Path("docs/source/cards").resolve()
 CARDPOOL_CSV_DEFAULT = "edison_cardpool.csv"
 PAGE_LOAD_TIMEOUT    = 30  # seconds (efcom)
-EFCOM_DELAY_SECONDS  = 2
+EFCOM_DELAY_SECONDS  = 15
+EFCOM_MAX_ATTEMPTS   = 3
+EFCOM_RETRY_SECONDS  = 60   # doubles after each failed attempt
+EFCOM_MAX_RETRY_WAIT = 300  # give up if the site asks us to wait longer
+
+EFCOM_HEADING = "## Edisonformat.com (Historical, Pre-UTW Rulings)"
 
 # ---------------------------------------------------------------------------
 # Errata / name-mapping table
@@ -197,7 +206,7 @@ def _render_efnet_section(data: EfnetData | None) -> str:
 def _render_efcom_section(data: EfcomData | None) -> str:
     if data is None:
         return (
-            "## Edisonformat.com (Historical, Pre-UTW Rulings)\n\n"
+            f"{EFCOM_HEADING}\n\n"
             f"### Card Text\n\n"
             f"> {_NO_TEXT}\n\n"
             f"### Card Rulings\n\n"
@@ -208,7 +217,7 @@ def _render_efcom_section(data: EfcomData | None) -> str:
     card_text_block = "\n".join(f'> {line}' for line in card_text_block.split("\n"))
     rulings_block = data.rulings if data.rulings else _NO_RULING
     return (
-        "## Edisonformat.com (Historical, Pre-UTW Rulings)\n\n"
+        f"{EFCOM_HEADING}\n\n"
         f"Source: [https://www.edisonformat.com/rulings](https://www.edisonformat.com/rulings)\n\n"
         f"### Card Text\n\n"
         f"{card_text_block}\n\n"
@@ -221,10 +230,15 @@ def build_full_markdown(
     card_name: str,
     efnet: EfnetData | None,
     efcom: EfcomData | None,
+    saved_efcom_section: str | None = None,
 ) -> str:
-    """Render the complete Markdown file for a card from both data sources."""
+    """
+    Render the complete Markdown file for a card from both data sources.
+
+    A saved efcom section, if given, is used as is in place of efcom.
+    """
     efnet_section = _render_efnet_section(efnet)
-    efcom_section = _render_efcom_section(efcom)
+    efcom_section = saved_efcom_section or _render_efcom_section(efcom)
     return f"# {card_name}\n\n{efnet_section}\n\n\n{efcom_section}\n"
 
 
@@ -232,10 +246,38 @@ def build_full_markdown(
 # SECTION 3 — EFCOM FETCH PHASE
 # ============================================================================
 
+class EfcomUnavailable(Exception):
+    """edisonformat.com is rate limiting us or temporarily down."""
+
+
 def _efcom_fetch_page(session: requests.Session, url: str) -> BeautifulSoup:
-    response = session.get(url, timeout=PAGE_LOAD_TIMEOUT)
-    response.raise_for_status()
-    return BeautifulSoup(response.text, "html.parser")
+    """
+    Fetch one page, waiting and retrying on rate limits and outages.
+
+    Raises EfcomUnavailable if the site doesn't recover.  Other HTTP errors
+    (e.g. a 404 because a page moved) need a fix here, so they are raised as is.
+    """
+    for attempt in range(1, EFCOM_MAX_ATTEMPTS + 1):
+        wait = EFCOM_RETRY_SECONDS * 2 ** (attempt - 1)
+        try:
+            response = session.get(url, timeout=PAGE_LOAD_TIMEOUT)
+        except (requests.ConnectionError, requests.Timeout) as error:
+            problem = str(error)
+        else:
+            if response.status_code != 429 and response.status_code < 500:
+                response.raise_for_status()
+                return BeautifulSoup(response.text, "html.parser")
+            problem = f"HTTP {response.status_code}"
+            retry_after = response.headers.get("Retry-After", "")
+            if retry_after.isdecimal():
+                wait = max(wait, int(retry_after))
+
+        if attempt == EFCOM_MAX_ATTEMPTS or wait > EFCOM_MAX_RETRY_WAIT:
+            break
+        print(f"[efcom]   {problem}. Retrying in {wait} seconds.")
+        time.sleep(wait)
+
+    raise EfcomUnavailable(f"{problem} for {url}")
 
 
 def _efcom_extract_rulings_html(soup: BeautifulSoup) -> str:
@@ -364,17 +406,27 @@ def _efcom_parse_card(card_md: str, source_url: str) -> EfcomData:
     )
 
 
-def fetch_efcom_cards(skip: bool = False) -> dict[str, EfcomData]:
+def load_saved_efcom_sections(card_data: dict[str, dict]) -> dict[str, str]:
+    """Return slug → the historical section of each page already generated."""
+    sections: dict[str, str] = {}
+    for slug in card_data:
+        path = output_path(slug)
+        if not path.is_file():
+            continue
+        _, heading, body = path.read_text(encoding="utf-8").partition(EFCOM_HEADING)
+        if heading:
+            sections[slug] = heading + body.removesuffix("\n")
+    print(f"[efcom] Kept the historical sections of {len(sections)} existing pages.")
+    return sections
+
+
+def fetch_efcom_cards() -> dict[str, EfcomData]:
     """
     Fetch all edisonformat.com rulings pages sequentially.
 
     Returns a dict mapping final (errata-resolved) slug → EfcomData.
     Cards that hit an errata mapping are logged.  Duplicates are skipped.
     """
-    if skip:
-        print("[efcom] Skipping efcom phase (--skip-efcom).")
-        return {}
-
     results: dict[str, EfcomData] = {}
 
     with requests.Session() as session:
@@ -493,7 +545,7 @@ def validate_efcom_coverage(
         if not path.is_file():
             continue
         text = path.read_text(encoding="utf-8")
-        historical = text.partition("## Edisonformat.com (Historical, Pre-UTW Rulings)")[2]
+        historical = text.partition(EFCOM_HEADING)[2]
         if not historical:
             continue
         existing_text = historical.partition("### Card Text\n\n")[2].partition("\n\n### Card Rulings")[0].strip()
@@ -522,13 +574,18 @@ def merge_and_write(
     card_data: dict[str, dict],
     efnet_cards: dict[str, EfnetData],
     efcom_cards: dict[str, EfcomData],
+    saved_efcom_sections: dict[str, str] | None = None,
 ) -> None:
     """
     For every slug in the cardpool CSV, render and write a single Markdown
     file combining both sources.  Logs a reconciliation report at the end.
+
+    If saved_efcom_sections is given, efcom wasn't fetched and those sections
+    are written back unchanged.
     """
     csv_slugs   = set(card_data.keys())
-    efcom_slugs = set(efcom_cards.keys())
+    saved       = saved_efcom_sections or {}
+    efcom_slugs = set(efcom_cards.keys()) | set(saved.keys())
 
     # efcom cards that are absent from the CSV (banned, section headers, etc.)
     efcom_extras = efcom_slugs - csv_slugs
@@ -546,9 +603,9 @@ def merge_and_write(
 
         if efnet is None:
             no_efnet += 1
-        if efcom is None:
+        if slug not in efcom_slugs:
             no_efcom += 1
-        if efnet is None and efcom is None:
+        if efnet is None and slug not in efcom_slugs:
             no_either += 1
 
         # Use the card_name from whichever source we have, preferring efnet
@@ -560,7 +617,7 @@ def merge_and_write(
         path = output_path(slug)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
-            build_full_markdown(display_name, efnet, efcom),
+            build_full_markdown(display_name, efnet, efcom, saved.get(slug)),
             encoding="utf-8",
             newline="\n",
         )
@@ -612,14 +669,23 @@ def _run(args: argparse.Namespace) -> None:
     efnet_cards = load_efnet_cards(args.json_dir, card_data)
     print()
 
-    # Phase B — efcom (sequential pages)
-    efcom_cards = fetch_efcom_cards(skip=args.skip_efcom)
+    # Phase B — efcom (sequential pages, or what the existing pages already have)
+    efcom_cards: dict[str, EfcomData] = {}
+    fetched = False
+    if not args.skip_efcom:
+        try:
+            efcom_cards = fetch_efcom_cards()
+            fetched = True
+        except EfcomUnavailable as error:
+            # "::warning::" shows up as an annotation on the GitHub Actions run
+            print(f"::warning::edisonformat.com unavailable, keeping existing rulings: {error}")
+    if fetched:
+        validate_efcom_coverage(card_data, efcom_cards)
+    saved_efcom_sections = None if fetched else load_saved_efcom_sections(card_data)
     print()
 
     # Phase C — merge & write
-    if not args.skip_efcom:
-        validate_efcom_coverage(card_data, efcom_cards)
-    merge_and_write(card_data, efnet_cards, efcom_cards)
+    merge_and_write(card_data, efnet_cards, efcom_cards, saved_efcom_sections)
 
 
 def main() -> None:
@@ -631,7 +697,7 @@ def main() -> None:
     parser.add_argument("--json-dir",   required=True,
                         help="Path to the cloned efnet card JSON directory")
     parser.add_argument("--skip-efcom", action="store_true",
-                        help="Skip the edisonformat.com fetch phase entirely")
+                        help="Don't fetch edisonformat.com; keep the existing historical sections")
     parser.add_argument("--input",      default=CARDPOOL_CSV_DEFAULT,
                         help=f"Cardpool CSV file (default: {CARDPOOL_CSV_DEFAULT})")
 
